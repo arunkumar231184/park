@@ -1,0 +1,9 @@
+{
+  "name": "Copy of UK Park & Charge",
+  "description": "A smart assistant for UK drivers to find parking and EV charging spots with real-time availability and smart routing.",
+  "requestFramePermissions": [
+    "geolocation",
+    "camera",
+    "microphone"
+  ]
+}
