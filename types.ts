@@ -44,6 +44,7 @@ export interface LocationSpot {
   lastUpdated: string;
   reliabilityScore: number;
   reviews: Review[];
+  isInUlez?: boolean;
   restrictions?: {
     heightLimit?: number;
     isUlez?: boolean;

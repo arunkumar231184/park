@@ -54,12 +54,36 @@ export const getProAdvice = async (query: string, history: any[]) => {
       ],
       config: {
         thinkingConfig: { thinkingBudget: 32768 },
-        systemInstruction: "You are an elite UK transport consultant. Use your advanced reasoning to solve complex multi-stop route planning.",
+        systemInstruction: "You are an elite UK transport consultant. Use your advanced reasoning to solve complex multi-stop route planning, focusing on maximizing efficiency and identifying spots with both parking and EV charging (Hybrid spots).",
       }
     });
     return { text: response.text || "No response generated." };
   } catch (e) {
     return { text: "Error in reasoning module." };
+  }
+};
+
+export const optimizeRouteOrder = async (spots: LocationSpot[], startPos: { lat: number, lng: number }) => {
+  const ai = getAI();
+  try {
+    const spotList = spots.map((s, idx) => `ID ${idx}: ${s.name} (${s.lat}, ${s.lng})`).join('\n');
+    const prompt = `Given the starting position (${startPos.lat}, ${startPos.lng}) and the following list of locations:\n${spotList}\n\nProvide the optimal visiting sequence to minimize travel distance. Return ONLY an array of the indices in the visiting order, like [2, 0, 1].`;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-3-flash-preview",
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.ARRAY,
+          items: { type: Type.INTEGER }
+        }
+      }
+    });
+    return JSON.parse(response.text?.trim() || '[]');
+  } catch (e) {
+    console.error("Route optimization failed", e);
+    return null;
   }
 };
 
@@ -150,11 +174,16 @@ export const textToSpeech = async (text: string) => {
   }
 };
 
-export const connectLive = (
-  onTranscript: (text: string, isUser: boolean) => void, 
-  onSearchRequest: (query: string) => void,
-  onError: (error: string) => void
-) => {
+interface LiveCallbacks {
+  onTranscript: (text: string, isUser: boolean) => void;
+  onSearchRequest: (query: string) => void;
+  onAddTripRequest: (spotName: string) => void;
+  onOptimizeRequest: () => void;
+  onStopRequest: () => void;
+  onError: (error: string) => void;
+}
+
+export const connectLive = (callbacks: LiveCallbacks) => {
   const ai = getAI();
   const outputAudioContext = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
   let nextStartTime = 0;
@@ -164,15 +193,42 @@ export const connectLive = (
     name: 'search_location',
     parameters: {
       type: Type.OBJECT,
-      description: 'Search for parking or EV charging spots in a specific UK location or area.',
+      description: 'Find parking, EV charging, or combined Hybrid spots in a UK area or city.',
       properties: {
-        query: {
-          type: Type.STRING,
-          description: 'The location name, postcode, or area to search in (e.g., "Soho", "Manchester Piccadilly").',
-        },
+        query: { type: Type.STRING, description: 'Area name or postcode. Mention if you specifically want Hybrid spots.' }
       },
-      required: ['query'],
-    },
+      required: ['query']
+    }
+  };
+
+  const addToTripFn = {
+    name: 'add_to_trip',
+    parameters: {
+      type: Type.OBJECT,
+      description: 'Add a specific parking or charging spot to the current trip plan.',
+      properties: {
+        spot_name: { type: Type.STRING, description: 'The name of the spot to add.' }
+      },
+      required: ['spot_name']
+    }
+  };
+
+  const optimizeTripFn = {
+    name: 'optimize_trip',
+    parameters: {
+      type: Type.OBJECT,
+      description: 'Run the smart route optimizer for the current trip plan.',
+      properties: {}
+    }
+  };
+
+  const stopVoiceModeFn = {
+    name: 'stop_voice_mode',
+    parameters: {
+      type: Type.OBJECT,
+      description: 'Stop the voice assistant session.',
+      properties: {}
+    }
   };
 
   const sessionPromise = ai.live.connect({
@@ -180,28 +236,35 @@ export const connectLive = (
     callbacks: {
       onopen: () => console.log('Live session opened'),
       onmessage: async (message: LiveServerMessage) => {
-        // Handle Tool Calls
         if (message.toolCall) {
           for (const fc of message.toolCall.functionCalls) {
+            let result = "Action executed.";
             if (fc.name === 'search_location') {
-              const query = (fc.args as any).query;
-              onSearchRequest(query);
-              
-              // Respond to the model to confirm action
-              sessionPromise.then(session => {
-                session.sendToolResponse({
-                  functionResponses: [{
-                    id: fc.id,
-                    name: fc.name,
-                    response: { result: `Searching for spots near ${query}...` },
-                  }]
-                });
-              });
+              callbacks.onSearchRequest((fc.args as any).query);
+              result = `Searching for ${(fc.args as any).query}...`;
+            } else if (fc.name === 'add_to_trip') {
+              callbacks.onAddTripRequest((fc.args as any).spot_name);
+              result = `Adding ${(fc.args as any).spot_name} to trip.`;
+            } else if (fc.name === 'optimize_trip') {
+              callbacks.onOptimizeRequest();
+              result = "Optimizing your route sequence.";
+            } else if (fc.name === 'stop_voice_mode') {
+              callbacks.onStopRequest();
+              result = "Voice mode deactivated.";
             }
+            
+            sessionPromise.then(session => {
+              session.sendToolResponse({
+                functionResponses: {
+                  id: fc.id,
+                  name: fc.name,
+                  response: { result },
+                }
+              });
+            });
           }
         }
 
-        // Handle Audio Output
         const parts = message.serverContent?.modelTurn?.parts || [];
         for (const part of parts) {
           if (part.inlineData?.data) {
@@ -216,11 +279,10 @@ export const connectLive = (
           }
         }
 
-        // Handle Transcriptions
         if (message.serverContent?.outputTranscription) {
-          onTranscript(message.serverContent.outputTranscription.text, false);
+          callbacks.onTranscript(message.serverContent.outputTranscription.text, false);
         } else if (message.serverContent?.inputTranscription) {
-          onTranscript(message.serverContent.inputTranscription.text, true);
+          callbacks.onTranscript(message.serverContent.inputTranscription.text, true);
         }
 
         if (message.serverContent?.interrupted) {
@@ -231,7 +293,7 @@ export const connectLive = (
       },
       onerror: (e) => {
         console.error('Live Error:', e);
-        onError("Network error: Failed to connect to Gemini Live. Check your API key and connection.");
+        callbacks.onError("Network error: Check your API key and connection.");
       },
       onclose: () => console.log('Live session closed'),
     },
@@ -239,8 +301,8 @@ export const connectLive = (
       responseModalities: [Modality.AUDIO],
       outputAudioTranscription: {},
       inputAudioTranscription: {},
-      tools: [{ functionDeclarations: [searchLocationFn] }],
-      systemInstruction: "You are a voice-driven UK parking assistant. When the user asks to find parking or charging, call search_location. Keep responses brief."
+      tools: [{ functionDeclarations: [searchLocationFn, addToTripFn, optimizeTripFn, stopVoiceModeFn] }],
+      systemInstruction: "You are the voice assistant for 'UK Park & Charge'. Your primary role is to trigger tools based on user speech. Use 'search_location' for queries about finding spots (Parking, EV, or Hybrid). Use 'add_to_trip' if the user wants to add a specific spot by name. Use 'optimize_trip' if the user asks to plan, optimize, or reorder their route. Use 'stop_voice_mode' if the user says 'stop', 'quit', or 'bye'. Hybrid spots offer BOTH parking and charging and are highly recommended. Keep your audio responses brief and professional."
     }
   });
 
@@ -259,9 +321,7 @@ export const connectLive = (
             mimeType: 'audio/pcm;rate=16000' 
           }
         });
-      } catch (e) {
-        console.error("Failed to send audio:", e);
-      }
+      } catch (e) {}
     },
     close: async () => {
       try {
@@ -277,7 +337,7 @@ export const parseLocationRequest = async (query: string) => {
   try {
     const response = await ai.models.generateContent({
       model: "gemini-flash-lite-latest",
-      contents: `Extract coordinates for: "${query}". Return JSON with locationName, latitude, longitude, postcode.`,
+      contents: `Extract coordinates for: "${query}".`,
       config: {
         responseMimeType: "application/json",
         responseSchema: {
@@ -285,14 +345,17 @@ export const parseLocationRequest = async (query: string) => {
           properties: {
             locationName: { type: Type.STRING },
             latitude: { type: Type.NUMBER },
-            longitude: { type: Type.NUMBER },
-            postcode: { type: Type.STRING }
+            longitude: { type: Type.NUMBER }
           },
           required: ['locationName', 'latitude', 'longitude']
         }
       }
     });
-    return JSON.parse(response.text?.trim() || '{}');
+    const parsed = JSON.parse(response.text?.trim() || '{}');
+    // Sanitize to ensure we return numbers
+    if (parsed.latitude && isNaN(Number(parsed.latitude))) parsed.latitude = undefined;
+    if (parsed.longitude && isNaN(Number(parsed.longitude))) parsed.longitude = undefined;
+    return parsed;
   } catch (e) { return null; }
 };
 
@@ -301,9 +364,7 @@ export const findSpotsAtLocation = async (query: string, lat: number, lng: numbe
   try {
     const response = await ai.models.generateContent({
       model: "gemini-3-flash-preview",
-      contents: `Search for 5 high-quality real parking or EV charging spots near ${query} (Lat: ${lat}, Lng: ${lng}). 
-      Ensure 'type' is strictly one of 'PARKING', 'EV_CHARGER', or 'HYBRID'. 
-      Prioritize accuracy for price and availability.`,
+      contents: `Search for parking/charging near ${query}. Focus especially on Hybrid spots which offer both services. Also identify if each location is within a ULEZ (Ultra Low Emission Zone).`,
       config: {
         tools: [{ googleSearch: {} }],
         responseMimeType: "application/json",
@@ -324,27 +385,8 @@ export const findSpotsAtLocation = async (query: string, lat: number, lng: numbe
               description: { type: Type.STRING },
               lastUpdated: { type: Type.STRING },
               reliabilityScore: { type: Type.NUMBER },
-              restrictions: {
-                type: Type.OBJECT,
-                properties: {
-                  heightLimit: { type: Type.NUMBER },
-                  isUlez: { type: Type.BOOLEAN },
-                  isCongestionZone: { type: Type.BOOLEAN },
-                  isAccessible: { type: Type.BOOLEAN },
-                  isCovered: { type: Type.BOOLEAN }
-                }
-              },
-              chargerInfo: {
-                type: Type.OBJECT,
-                properties: {
-                  speed: { type: Type.STRING },
-                  connectors: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  pricePerKWh: { type: Type.NUMBER },
-                  reliabilityScore: { type: Type.NUMBER },
-                  isTethered: { type: Type.BOOLEAN },
-                  provider: { type: Type.STRING }
-                }
-              }
+              isInUlez: { type: Type.BOOLEAN, description: 'True if the location is within the London Ultra Low Emission Zone.' },
+              reviews: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { author: { type: Type.STRING }, rating: { type: Type.NUMBER }, comment: { type: Type.STRING }, date: { type: Type.STRING } } } }
             },
             required: ['id', 'name', 'type', 'status', 'lat', 'lng', 'address', 'pricePerHour', 'availability', 'lastUpdated', 'reliabilityScore']
           }
@@ -352,10 +394,18 @@ export const findSpotsAtLocation = async (query: string, lat: number, lng: numbe
       }
     });
     const parsed = JSON.parse(response.text?.trim() || '[]');
-    return parsed.map((item: any) => ({
-      ...item,
-      type: item.type.toUpperCase() as SpotType
-    }));
+    // Filter out items with invalid coordinates to prevent Leaflet crash
+    return parsed
+      .filter((item: any) => 
+        item.lat !== null && item.lat !== undefined && !isNaN(Number(item.lat)) &&
+        item.lng !== null && item.lng !== undefined && !isNaN(Number(item.lng))
+      )
+      .map((item: any) => ({
+        ...item,
+        lat: Number(item.lat),
+        lng: Number(item.lng),
+        type: item.type.toUpperCase() as SpotType
+      }));
   } catch (e) { return null; }
 };
 
@@ -364,8 +414,7 @@ export const refreshSpotStatus = async (spot: LocationSpot) => {
   try {
     const response = await ai.models.generateContent({
       model: "gemini-3-flash-preview",
-      contents: `Refresh the current real-time status and price for ${spot.name} at ${spot.address}. 
-      Return only JSON with 'status' (AVAILABLE, BUSY, FULL, OUT_OF_ORDER) and 'pricePerHour'.`,
+      contents: `Refresh status for ${spot.name}.`,
       config: {
         tools: [{ googleSearch: {} }],
         responseMimeType: "application/json",
